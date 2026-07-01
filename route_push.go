@@ -9,6 +9,8 @@ import (
 	"github.com/gofiber/fiber/v2/utils"
 
 	"github.com/finb/bark-server/v2/apns"
+	"github.com/finb/bark-server/v2/database"
+	"github.com/finb/bark-server/v2/fcm"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -256,21 +258,57 @@ func push(params map[string]interface{}) (int, error) {
 		msg.Body = "Empty Message"
 	}
 
-	deviceToken, err := db.DeviceTokenByKey(msg.DeviceKey)
+	tokens, err := db.DeviceTokensByKey(msg.DeviceKey)
 	if err != nil {
 		return 400, fmt.Errorf("failed to get device token: %v", err)
 	}
 
-	msg.DeviceToken = deviceToken
+	var lastErr error
+	pushed := false
 
-	code, err := apns.Push(&msg)
-
-	// Invalid token, delete it from database.
-	if code == 410 || (code == 400 && strings.Contains(err.Error(), "BadDeviceToken")) {
-		_, _ = db.SaveDeviceTokenByKey(msg.DeviceKey, "")
+	// Push to iOS via APNS
+	if token, ok := tokens[database.PlatformIOS]; ok && token != "" {
+		msg.DeviceToken = token
+		code, pushErr := apns.Push(&msg)
+		if pushErr != nil {
+			// Invalid token, clear it from database
+			if code == 410 || (code == 400 && strings.Contains(pushErr.Error(), "BadDeviceToken")) {
+				_, _ = db.SaveDeviceTokenByKey(msg.DeviceKey, "", database.PlatformIOS)
+			}
+			lastErr = pushErr
+		} else {
+			pushed = true
+		}
 	}
-	if err != nil {
-		return 500, fmt.Errorf("push failed: %v", err)
+
+	// Push to Android via FCM
+	if token, ok := tokens[database.PlatformAndroid]; ok && token != "" {
+		if fcm.IsEnabled() {
+			fcmMsg := fcm.PushMessage{
+				DeviceToken: token,
+				Title:       msg.Title,
+				Body:        msg.Body,
+				Sound:       msg.Sound,
+				ExtParams:   msg.ExtParams,
+			}
+			code, pushErr := fcm.Push(&fcmMsg)
+			if pushErr != nil {
+				// Invalid/unregistered token, clear it
+				if code == 404 {
+					_, _ = db.SaveDeviceTokenByKey(msg.DeviceKey, "", database.PlatformAndroid)
+				}
+				lastErr = pushErr
+			} else {
+				pushed = true
+			}
+		}
+	}
+
+	if !pushed && lastErr != nil {
+		return 500, fmt.Errorf("push failed: %v", lastErr)
+	}
+	if !pushed {
+		return 400, fmt.Errorf("no device token found for push")
 	}
 	return 200, nil
 }

@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	"fmt"
 	"os"
 	"strings"
 
@@ -19,14 +20,28 @@ type MySQL struct {
 var mysqlDB *sql.DB
 
 const (
-	dbSchema = "" +
+	// Initial table creation (no platform column initially)
+	dbSchemaCreate = "" +
 		"CREATE TABLE IF NOT EXISTS `devices` (" +
 		"    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT," +
 		"    `key` VARCHAR(255) NOT NULL," +
-		"    `token` VARCHAR(255) NOT NULL," +
+		"    `token` VARCHAR(512) NOT NULL," +
 		"    PRIMARY KEY (`id`)," +
 		"    UNIQUE KEY `key` (`key`)" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+
+	// Migration: add platform column and adjust index
+	dbSchemaMigrate1 = "" +
+		"ALTER TABLE `devices` " +
+		"ADD COLUMN `platform` VARCHAR(16) NOT NULL DEFAULT 'ios'"
+
+	dbSchemaMigrate2 = "" +
+		"ALTER TABLE `devices` " +
+		"DROP INDEX `key`"
+
+	dbSchemaMigrate3 = "" +
+		"ALTER TABLE `devices` " +
+		"ADD UNIQUE INDEX `key_platform` (`key`, `platform`)"
 )
 
 func NewMySQL(dsn string) Database {
@@ -35,10 +50,15 @@ func NewMySQL(dsn string) Database {
 		logger.Fatalf("failed to open database connection (%s): %v", dsn, err)
 	}
 
-	_, err = db.Exec(dbSchema)
+	_, err = db.Exec(dbSchemaCreate)
 	if err != nil {
-		logger.Fatalf("failed to init database schema(%s): %v", dbSchema, err)
+		logger.Fatalf("failed to init database schema(%s): %v", dbSchemaCreate, err)
 	}
+
+	// Run migrations (ignore errors if already applied)
+	_, _ = db.Exec(dbSchemaMigrate1)
+	_, _ = db.Exec(dbSchemaMigrate2)
+	_, _ = db.Exec(dbSchemaMigrate3)
 
 	mysqlDB = db
 	return &MySQL{}
@@ -102,8 +122,9 @@ func (d *MySQL) CountAll() (int, error) {
 }
 
 func (d *MySQL) DeviceTokenByKey(key string) (string, error) {
+	// Backward compat: return iOS token
 	var token string
-	err := mysqlDB.QueryRow("SELECT `token` FROM `devices` WHERE `key`=? ", key).Scan(&token)
+	err := mysqlDB.QueryRow("SELECT `token` FROM `devices` WHERE `key`=? AND `platform`='ios'", key).Scan(&token)
 	if err != nil {
 		return "", err
 	}
@@ -111,13 +132,40 @@ func (d *MySQL) DeviceTokenByKey(key string) (string, error) {
 	return token, nil
 }
 
-func (d *MySQL) SaveDeviceTokenByKey(key, token string) (string, error) {
+func (d *MySQL) DeviceTokensByKey(key string) (map[string]string, error) {
+	rows, err := mysqlDB.Query("SELECT `platform`, `token` FROM `devices` WHERE `key`=?", key)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make(map[string]string)
+	for rows.Next() {
+		var platform, token string
+		if err := rows.Scan(&platform, &token); err != nil {
+			return nil, err
+		}
+		result[platform] = token
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(result) == 0 {
+		return nil, fmt.Errorf("failed to get [%s] device token from database", key)
+	}
+	return result, nil
+}
+
+func (d *MySQL) SaveDeviceTokenByKey(key, token, platform string) (string, error) {
 	if key == "" {
-		// Generate a new UUID as the deviceKey when a new device register
 		key = shortuuid.New()
 	}
 
-	_, err := mysqlDB.Exec("INSERT INTO `devices` (`key`,`token`) VALUES (?,?) ON DUPLICATE KEY UPDATE `token`=?", key, token, token)
+	_, err := mysqlDB.Exec(
+		"INSERT INTO `devices` (`key`,`token`,`platform`) VALUES (?,?,?) ON DUPLICATE KEY UPDATE `token`=?",
+		key, token, platform, token,
+	)
 	if err != nil {
 		return "", err
 	}

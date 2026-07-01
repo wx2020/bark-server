@@ -10,6 +10,7 @@ import (
 
 	"github.com/finb/bark-server/v2/apns"
 	"github.com/finb/bark-server/v2/database"
+	"github.com/finb/bark-server/v2/fcm"
 
 	jsoniter "github.com/json-iterator/go"
 
@@ -50,6 +51,7 @@ func runServer(c *cli.Context) error {
 	fiberApp := createFiberApp(c, network)
 	setupRouter(c, fiberApp)
 	initializeDatabase(c)
+	initializeFCM(c)
 	setupGracefulShutdown(fiberApp)
 	return startServer(c, fiberApp, network)
 }
@@ -121,6 +123,12 @@ func initializeDatabase(c *cli.Context) {
 	}
 
 	db = database.NewBboltdb(c.String("data"))
+}
+
+func initializeFCM(c *cli.Context) {
+	if err := fcm.Init(c.String("fcm-credentials"), c.String("fcm-project-id")); err != nil {
+		logger.Fatalf("Failed to initialize FCM: %v", err)
+	}
 }
 
 func setupGracefulShutdown(fiberApp *fiber.App) {
@@ -293,6 +301,18 @@ func getAppFlags() []cli.Flag {
 			EnvVars: []string{"BARK_SERVER_MAX_APNS_CLIENT_COUNT"},
 			Value:   1,
 			Action:  func(ctx *cli.Context, v int) error { return apns.ReCreateAPNS(v) },
+		},
+		&cli.StringFlag{
+			Name:    "fcm-credentials",
+			Usage:   "Path to Firebase service account JSON credentials",
+			EnvVars: []string{"BARK_SERVER_FCM_CREDENTIALS"},
+			Value:   "",
+		},
+		&cli.StringFlag{
+			Name:    "fcm-project-id",
+			Usage:   "Firebase project ID for FCM",
+			EnvVars: []string{"BARK_SERVER_FCM_PROJECT_ID"},
+			Value:   "",
 		},
 		&cli.IntFlag{
 			Name:    "concurrency",

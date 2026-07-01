@@ -1,6 +1,7 @@
 package database
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,41 +49,116 @@ func (d *BboltDB) Close() error {
 	return db.Close()
 }
 
-// DeviceTokenByKey get device token of specified key
+// DeviceTokenByKey get device token of specified key (backward compat: returns iOS token)
 func (d *BboltDB) DeviceTokenByKey(key string) (string, error) {
+	// Try new format: key|ios
+	if token, err := d.getTokenByKey(key, PlatformIOS); err == nil {
+		return token, nil
+	}
+	// Fallback to old format: key (backward compatible with pre-platform data)
+	return d.getLegacyTokenByKey(key)
+}
+
+func (d *BboltDB) getLegacyTokenByKey(key string) (string, error) {
 	var token string
 	err := db.View(func(tx *bbolt.Tx) error {
-		if bs := tx.Bucket([]byte(bucketName)).Get([]byte(key)); bs == nil {
+		bs := tx.Bucket([]byte(bucketName)).Get([]byte(key))
+		if bs == nil {
 			return fmt.Errorf("failed to get [%s] device token from database", key)
-		} else {
-			token = string(bs)
-			if len(token) == 0 {
-				return fmt.Errorf("device token invalid")
-			}
-			return nil
 		}
+		token = string(bs)
+		if len(token) == 0 {
+			return fmt.Errorf("device token invalid")
+		}
+		return nil
 	})
 	if err != nil {
 		return "", err
 	}
-
 	return token, nil
 }
 
-// SaveDeviceToken create or update device token of specified key
-func (d *BboltDB) SaveDeviceTokenByKey(key, deviceToken string) (string, error) {
+func (d *BboltDB) getTokenByKey(key, platform string) (string, error) {
+	bk := []byte(key + "|" + platform)
+	var token string
+	err := db.View(func(tx *bbolt.Tx) error {
+		bs := tx.Bucket([]byte(bucketName)).Get(bk)
+		if bs == nil {
+			return fmt.Errorf("not found")
+		}
+		token = string(bs)
+		if len(token) == 0 {
+			return fmt.Errorf("device token invalid")
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// DeviceTokensByKey returns all platform tokens for a key: map[platform]token
+func (d *BboltDB) DeviceTokensByKey(key string) (map[string]string, error) {
+	result := make(map[string]string)
+	prefix := []byte(key + "|")
+
+	err := db.View(func(tx *bbolt.Tx) error {
+		bucket := tx.Bucket([]byte(bucketName))
+		c := bucket.Cursor()
+		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			platform := string(k[len(prefix):])
+			result[platform] = string(v)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Fallback: also check old format (no platform suffix) - treat as ios
+	if _, hasIOS := result[PlatformIOS]; !hasIOS {
+		if token, err := d.getLegacyTokenByKey(key); err == nil && token != "" {
+			result[PlatformIOS] = token
+		}
+	}
+
+	if len(result) == 0 {
+		return nil, fmt.Errorf("failed to get [%s] device token from database", key)
+	}
+	return result, nil
+}
+
+// SaveDeviceToken create or update device token of specified key and platform
+func (d *BboltDB) SaveDeviceTokenByKey(key, deviceToken, platform string) (string, error) {
 	err := db.Update(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket([]byte(bucketName))
 
-		// If the deviceKey is empty or the corresponding deviceToken cannot be obtained from the database,
-		// it is considered as a new device registration
-		if key == "" || bucket.Get([]byte(key)) == nil {
-			// Generate a new UUID as the deviceKey when a new device register
+		// Check if any platform token exists for this key (new format)
+		hasExisting := false
+		prefix := []byte(key + "|")
+		c := bucket.Cursor()
+		for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+			hasExisting = true
+			break
+		}
+		// Also check old format
+		if !hasExisting {
+			hasExisting = bucket.Get([]byte(key)) != nil
+		}
+
+		// If the deviceKey is empty or has no existing tokens, generate a new UUID
+		if key == "" || !hasExisting {
 			key = shortuuid.New()
 		}
 
-		// update the deviceToken
-		return bucket.Put([]byte(key), []byte(deviceToken))
+		// Migrate: delete old format key if it exists
+		if bucket.Get([]byte(key)) != nil {
+			_ = bucket.Delete([]byte(key))
+		}
+
+		// Store with platform suffix
+		return bucket.Put([]byte(key+"|"+platform), []byte(deviceToken))
 	})
 
 	if err != nil {
@@ -92,13 +168,26 @@ func (d *BboltDB) SaveDeviceTokenByKey(key, deviceToken string) (string, error) 
 	return key, nil
 }
 
-// DeleteDeviceByKey delete device of specified key
+// DeleteDeviceByKey delete all tokens of specified key
 func (d *BboltDB) DeleteDeviceByKey(key string) error {
-	err := db.Update(func(tx *bbolt.Tx) error {
+	return db.Update(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket([]byte(bucketName))
-		return bucket.Delete([]byte(key))
+
+		// Delete old format
+		_ = bucket.Delete([]byte(key))
+
+		// Delete all platform-specific keys
+		prefix := []byte(key + "|")
+		var delKeys [][]byte
+		c := bucket.Cursor()
+		for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+			delKeys = append(delKeys, k)
+		}
+		for _, k := range delKeys {
+			_ = bucket.Delete(k)
+		}
+		return nil
 	})
-	return err
 }
 
 // bboltSetup setup the bbolt database
