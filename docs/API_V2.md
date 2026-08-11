@@ -5,6 +5,7 @@ processing has been done for the V1 version API; users should use the new REST A
 the V2 version.**
 
 - [API V2](#api-v2)
+    * [Register](#register)
     * [Push](#push)
         + [curl](#curl)
         + [golang](#golang)
@@ -17,6 +18,44 @@ the V2 version.**
         + [Healthz](#healthz)
         + [Info](#info)
     
+## Register
+
+Register a device token with `POST /register`. A device key can hold one token for each
+supported platform, so the same key can deliver a notification to both iOS and Android.
+
+| Field | Type | Description |
+| ----- | ---- | ----------- |
+| device_token | string | APNs or FCM registration token. The maximum length is 512 characters. |
+| device_key (optional) | string | Existing device key to update. When omitted, the server creates a new key. |
+| platform (optional) | string | `ios` or `android`. Defaults to `ios` for backward compatibility. |
+
+Register an Android FCM token and create a new device key:
+
+```sh
+curl -X POST "http://127.0.0.1:8080/register" \
+     -H 'Content-Type: application/json; charset=utf-8' \
+     -d '{
+  "device_token": "FCM_REGISTRATION_TOKEN",
+  "platform": "android"
+}'
+```
+
+To associate Android with an existing iOS registration, include that registration's
+`device_key`:
+
+```sh
+curl -X POST "http://127.0.0.1:8080/register" \
+     -H 'Content-Type: application/json; charset=utf-8' \
+     -d '{
+  "device_key": "ynJ5Ft4atkMkWeo2PAvFhF",
+  "device_token": "FCM_REGISTRATION_TOKEN",
+  "platform": "android"
+}'
+```
+
+The response returns the assigned key in both `data.key` and `data.device_key`.
+See [FCM.md](FCM.md) for server and Android client configuration.
+
 ## Push
 
 | Field | Type | Description |
@@ -40,6 +79,9 @@ the V2 version.**
 | ttl (optional) | integer | Time to live for archived messages, in seconds. Expired archived messages are deleted automatically |
 | url (optional) | string | Url that will jump when click notification |
 | action (optional) | string | Set to "none", tap notifications do nothing |
+
+When a `device_key` has both iOS and Android tokens, one push request is sent to both
+platforms: APNs is used for iOS and FCM is used for Android.
 
 ### curl
 

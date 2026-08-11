@@ -2,7 +2,18 @@
 
 <img src="https://wx3.sinaimg.cn/mw690/0060lm7Tly1g0nfnjjxbbj30sg0sg757.jpg" width=200px height=200px />
 
-[Bark](https://github.com/Finb/Bark) is an iOS App which allows you to push customed notifications to your iPhone.
+[Bark](https://github.com/Finb/Bark) is an iOS app that lets you send custom
+notifications to your devices. Bark Server delivers notifications through APNs for
+iOS and can optionally use Firebase Cloud Messaging (FCM) for Android clients.
+
+## Features
+
+- APNs push notifications for iOS
+- Optional FCM HTTP v1 push notifications for Android
+- One device key can address both iOS and Android tokens
+- Bbolt storage by default, with optional MySQL support
+- REST and MCP endpoints
+- Docker images for simple deployment
 
 ## Installation
 
@@ -65,8 +76,52 @@ task linux_amd64_v3
 
 Just run the server with `-dsn=user:pass@tcp(mysql_host)/bark`, it will use MySQL instead of file database Bbolt
 
+## Android Push with FCM
+
+Create a Firebase service account, download its JSON credentials, and start Bark
+Server with the credentials path and Firebase project ID:
+
+```sh
+./bark-server \
+  --addr 0.0.0.0:8080 \
+  --data ./bark-data \
+  --fcm-credentials ./firebase-service-account.json \
+  --fcm-project-id my-firebase-project
+```
+
+The corresponding environment variables are `BARK_SERVER_FCM_CREDENTIALS` and
+`BARK_SERVER_FCM_PROJECT_ID`.
+
+Register an Android FCM token:
+
+```sh
+curl -X POST "http://127.0.0.1:8080/register" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "device_token": "FCM_REGISTRATION_TOKEN",
+    "platform": "android"
+  }'
+```
+
+Use the returned `device_key` with the normal push API:
+
+```sh
+curl -X POST "http://127.0.0.1:8080/push" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "device_key": "YOUR_DEVICE_KEY",
+    "title": "Build complete",
+    "body": "The Android artifact is ready"
+  }'
+```
+
+To use the same key on iOS and Android, register both platform tokens with the same
+`device_key`. See [the FCM guide](docs/FCM.md) for Docker configuration, client
+requirements, and troubleshooting.
+
 ## Others
 
 * [API_V2.md](docs/API_V2.md).
+* [FCM.md](docs/FCM.md) - Configure Android push notifications with Firebase Cloud Messaging.
 * [MCP.md](docs/MCP.md).
 
