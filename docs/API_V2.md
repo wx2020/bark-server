@@ -22,12 +22,14 @@ the V2 version.**
 
 Register a device token with `POST /register`. A device key can hold one token for each
 supported platform, so the same key can deliver a notification to both iOS and Android.
+Supported device types are `ios` and `android`; `watchos` is not accepted (registration
+returns 400). The `device_type` request field is an alias of `platform`.
 
 | Field | Type | Description |
 | ----- | ---- | ----------- |
 | device_token | string | APNs or FCM registration token. The maximum length is 512 characters. |
 | device_key (optional) | string | Existing device key to update. When omitted, the server creates a new key. |
-| platform (optional) | string | `ios` or `android`. Defaults to `ios` for backward compatibility. |
+| platform (optional) | string | `ios` or `android`. Defaults to `ios` for backward compatibility. `device_type` is accepted as an alias. |
 
 Register an Android FCM token and create a new device key:
 

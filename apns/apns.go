@@ -144,7 +144,7 @@ func Push(msg *PushMessage) (code int, err error) {
 		return 500, err
 	}
 	if resp.StatusCode != 200 {
-		return resp.StatusCode, fmt.Errorf(resp.Reason)
+		return resp.StatusCode, fmt.Errorf("%s", resp.Reason)
 	}
 	return 200, nil
 }

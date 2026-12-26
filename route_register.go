@@ -1,7 +1,10 @@
 package main
 
 import (
+	"strings"
+
 	"github.com/finb/bark-server/v2/database"
+
 	"github.com/gofiber/fiber/v2"
 	"github.com/mritd/logger"
 )
@@ -9,6 +12,7 @@ import (
 type DeviceInfo struct {
 	DeviceKey   string `form:"device_key,omitempty" json:"device_key,omitempty" xml:"device_key,omitempty" query:"device_key,omitempty"`
 	DeviceToken string `form:"device_token,omitempty" json:"device_token,omitempty" xml:"device_token,omitempty" query:"device_token,omitempty"`
+	DeviceType  string `form:"device_type,omitempty" json:"device_type,omitempty" xml:"device_type,omitempty" query:"device_type,omitempty"`
 	Platform    string `form:"platform,omitempty" json:"platform,omitempty" xml:"platform,omitempty" query:"platform,omitempty"`
 
 	// compatible with old req
@@ -57,14 +61,23 @@ func doRegister(c *fiber.Ctx, compat bool) error {
 		return c.Status(400).JSON(failed(400, "device token is invalid"))
 	}
 
-	// Default platform to ios if not specified
-	if deviceInfo.Platform == "" {
-		deviceInfo.Platform = database.PlatformIOS
+	// device_type (upstream) and platform (FCM multi-platform) are aliases.
+	// Supported values: ios, android. watchos is intentionally not supported.
+	deviceType := strings.ToLower(strings.TrimSpace(deviceInfo.DeviceType))
+	if deviceType == "" {
+		deviceType = strings.ToLower(strings.TrimSpace(deviceInfo.Platform))
 	}
+	if deviceType == "" {
+		deviceType = database.DeviceTypeIOS
+	}
+	if deviceType != database.DeviceTypeIOS && deviceType != database.DeviceTypeAndroid {
+		return c.Status(400).JSON(failed(400, "invalid device type: %s", deviceType))
+	}
+	deviceInfo.DeviceType = deviceType
 
 	// if deviceInfo.DeviceKey=="", newKey will be filled with a new uuid
 	// otherwise it equal to deviceInfo.DeviceKey
-	newKey, err := db.SaveDeviceTokenByKey(deviceInfo.DeviceKey, deviceInfo.DeviceToken, deviceInfo.Platform)
+	newKey, err := db.SaveDeviceTokenByKey(deviceInfo.DeviceKey, deviceInfo.DeviceToken, deviceInfo.DeviceType)
 	if err != nil {
 		logger.Errorf("device registration failed: %v", err)
 		return c.Status(500).JSON(failed(500, "device registration failed: %v", err))
@@ -76,6 +89,8 @@ func doRegister(c *fiber.Ctx, compat bool) error {
 		"key":          deviceInfo.DeviceKey,
 		"device_key":   deviceInfo.DeviceKey,
 		"device_token": deviceInfo.DeviceToken,
+		"device_type":  deviceInfo.DeviceType,
+		"platform":     deviceInfo.DeviceType,
 	}))
 }
 

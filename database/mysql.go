@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 	_ "github.com/go-sql-driver/mysql"
@@ -20,28 +21,16 @@ type MySQL struct {
 var mysqlDB *sql.DB
 
 const (
-	// Initial table creation (no platform column initially)
 	dbSchemaCreate = "" +
 		"CREATE TABLE IF NOT EXISTS `devices` (" +
 		"    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT," +
 		"    `key` VARCHAR(255) NOT NULL," +
 		"    `token` VARCHAR(512) NOT NULL," +
+		"    `device_type` VARCHAR(20) NOT NULL DEFAULT 'ios'," +
+		"    `updated_at` BIGINT NOT NULL DEFAULT 0," +
 		"    PRIMARY KEY (`id`)," +
-		"    UNIQUE KEY `key` (`key`)" +
+		"    UNIQUE KEY `key_device_type` (`key`, `device_type`)" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
-
-	// Migration: add platform column and adjust index
-	dbSchemaMigrate1 = "" +
-		"ALTER TABLE `devices` " +
-		"ADD COLUMN `platform` VARCHAR(16) NOT NULL DEFAULT 'ios'"
-
-	dbSchemaMigrate2 = "" +
-		"ALTER TABLE `devices` " +
-		"DROP INDEX `key`"
-
-	dbSchemaMigrate3 = "" +
-		"ALTER TABLE `devices` " +
-		"ADD UNIQUE INDEX `key_platform` (`key`, `platform`)"
 )
 
 func NewMySQL(dsn string) Database {
@@ -55,13 +44,81 @@ func NewMySQL(dsn string) Database {
 		logger.Fatalf("failed to init database schema(%s): %v", dbSchemaCreate, err)
 	}
 
-	// Run migrations (ignore errors if already applied)
-	_, _ = db.Exec(dbSchemaMigrate1)
-	_, _ = db.Exec(dbSchemaMigrate2)
-	_, _ = db.Exec(dbSchemaMigrate3)
+	migrateMySQLDevice(db)
 
 	mysqlDB = db
 	return &MySQL{}
+}
+
+func mysqlColumnExists(db *sql.DB, column string) bool {
+	var count int
+	err := db.QueryRow(
+		"SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'devices' AND COLUMN_NAME = ?",
+		column,
+	).Scan(&count)
+	if err != nil {
+		logger.Fatalf("failed to check database schema: %v", err)
+	}
+	return count > 0
+}
+
+func mysqlIndexExists(db *sql.DB, index string) bool {
+	var count int
+	err := db.QueryRow(
+		"SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'devices' AND INDEX_NAME = ?",
+		index,
+	).Scan(&count)
+	if err != nil {
+		logger.Fatalf("failed to check database schema: %v", err)
+	}
+	return count > 0
+}
+
+func mysqlExecMigration(db *sql.DB, stmt string) {
+	if _, err := db.Exec(stmt); err != nil {
+		logger.Fatalf("failed to migrate database schema(%s): %v", stmt, err)
+	}
+}
+
+// migrateMySQLDevice upgrades pre-device_type tables (either the original
+// upstream schema with UNIQUE KEY on `key`, or this fork's earlier schema with
+// a `platform` column) to the multi-device-type schema.
+func migrateMySQLDevice(db *sql.DB) {
+	// 1. device_type column (rename the fork's legacy `platform` column if present)
+	if !mysqlColumnExists(db, "device_type") {
+		if mysqlColumnExists(db, "platform") {
+			mysqlExecMigration(db, "ALTER TABLE `devices` CHANGE COLUMN `platform` `device_type` VARCHAR(20) NOT NULL DEFAULT 'ios'")
+		} else {
+			mysqlExecMigration(db, "ALTER TABLE `devices` ADD COLUMN `device_type` VARCHAR(20) NOT NULL DEFAULT 'ios'")
+		}
+	}
+
+	// 2. updated_at column
+	if !mysqlColumnExists(db, "updated_at") {
+		mysqlExecMigration(db, "ALTER TABLE `devices` ADD COLUMN `updated_at` BIGINT NOT NULL DEFAULT 0")
+	}
+
+	// 3. widen token column for FCM registration tokens when needed
+	var tokenLength int
+	if err := db.QueryRow(
+		"SELECT COALESCE(CHARACTER_MAXIMUM_LENGTH, 0) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'devices' AND COLUMN_NAME = 'token'",
+	).Scan(&tokenLength); err != nil {
+		logger.Fatalf("failed to check database schema: %v", err)
+	}
+	if tokenLength > 0 && tokenLength < 512 {
+		mysqlExecMigration(db, "ALTER TABLE `devices` MODIFY COLUMN `token` VARCHAR(512) NOT NULL")
+	}
+
+	// 4. uniqueness must be on (key, device_type) so one key can hold multiple devices
+	if mysqlIndexExists(db, "key") {
+		mysqlExecMigration(db, "ALTER TABLE `devices` DROP INDEX `key`")
+	}
+	if mysqlIndexExists(db, "key_platform") {
+		mysqlExecMigration(db, "ALTER TABLE `devices` DROP INDEX `key_platform`")
+	}
+	if !mysqlIndexExists(db, "key_device_type") {
+		mysqlExecMigration(db, "ALTER TABLE `devices` ADD UNIQUE INDEX `key_device_type` (`key`, `device_type`)")
+	}
 }
 
 func NewMySQLWithTLS(dsn, tlsName, caPath, certPath, keyPath string, isSkipVerify bool) Database {
@@ -121,19 +178,24 @@ func (d *MySQL) CountAll() (int, error) {
 	return count, nil
 }
 
-func (d *MySQL) DeviceTokenByKey(key string) (string, error) {
-	// Backward compat: return iOS token
-	var token string
-	err := mysqlDB.QueryRow("SELECT `token` FROM `devices` WHERE `key`=? AND `platform`='ios'", key).Scan(&token)
+// DeviceTokenByKey returns one non-empty token for key, preferring iOS.
+func (d *MySQL) DeviceTokenByKey(key string) (*DeviceRecord, error) {
+	var token, deviceType string
+	var updatedAt int64
+	err := mysqlDB.QueryRow(
+		"SELECT `token`, `device_type`, `updated_at` FROM `devices` WHERE `key`=? AND `token`<>'' ORDER BY CASE `device_type` WHEN 'ios' THEN 0 ELSE 1 END LIMIT 1",
+		key,
+	).Scan(&token, &deviceType, &updatedAt)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	return token, nil
+	return &DeviceRecord{Token: token, Type: normalizeDeviceType(deviceType), UpdatedAt: updatedAt}, nil
 }
 
+// DeviceTokensByKey returns all non-empty tokens for key: map[device_type]token.
 func (d *MySQL) DeviceTokensByKey(key string) (map[string]string, error) {
-	rows, err := mysqlDB.Query("SELECT `platform`, `token` FROM `devices` WHERE `key`=?", key)
+	rows, err := mysqlDB.Query("SELECT `device_type`, `token` FROM `devices` WHERE `key`=? AND `token`<>''", key)
 	if err != nil {
 		return nil, err
 	}
@@ -141,11 +203,11 @@ func (d *MySQL) DeviceTokensByKey(key string) (map[string]string, error) {
 
 	result := make(map[string]string)
 	for rows.Next() {
-		var platform, token string
-		if err := rows.Scan(&platform, &token); err != nil {
+		var deviceType, token string
+		if err := rows.Scan(&deviceType, &token); err != nil {
 			return nil, err
 		}
-		result[platform] = token
+		result[normalizeDeviceType(deviceType)] = token
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -157,14 +219,17 @@ func (d *MySQL) DeviceTokensByKey(key string) (map[string]string, error) {
 	return result, nil
 }
 
-func (d *MySQL) SaveDeviceTokenByKey(key, token, platform string) (string, error) {
+func (d *MySQL) SaveDeviceTokenByKey(key, token, deviceType string) (string, error) {
 	if key == "" {
+		// Generate a new UUID as the deviceKey when a new device register
 		key = shortuuid.New()
 	}
 
+	deviceType = normalizeDeviceType(deviceType)
+	now := time.Now().Unix()
 	_, err := mysqlDB.Exec(
-		"INSERT INTO `devices` (`key`,`token`,`platform`) VALUES (?,?,?) ON DUPLICATE KEY UPDATE `token`=?",
-		key, token, platform, token,
+		"INSERT INTO `devices` (`key`,`token`,`device_type`,`updated_at`) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE `token`=?, `updated_at`=?",
+		key, token, deviceType, now, token, now,
 	)
 	if err != nil {
 		return "", err

@@ -79,7 +79,9 @@ curl -X POST "https://example.com/register" \
 
 The same device key can contain an iOS token and an Android token. Register each token
 with the same key and its corresponding `platform`. Requests without `platform` remain
-compatible with older clients and are treated as `ios`.
+compatible with older clients and are treated as `ios`. `device_type` is accepted as an
+alias of `platform`; supported values are `ios` and `android` (`watchos` is not
+supported and returns 400).
 
 ## Send a notification
 

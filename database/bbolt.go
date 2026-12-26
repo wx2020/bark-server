@@ -2,10 +2,12 @@ package database
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/lithammer/shortuuid/v3"
 	"github.com/mritd/logger"
@@ -49,56 +51,60 @@ func (d *BboltDB) Close() error {
 	return db.Close()
 }
 
-// DeviceTokenByKey get device token of specified key (backward compat: returns iOS token)
-func (d *BboltDB) DeviceTokenByKey(key string) (string, error) {
-	// Try new format: key|ios
-	if token, err := d.getTokenByKey(key, PlatformIOS); err == nil {
-		return token, nil
-	}
-	// Fallback to old format: key (backward compatible with pre-platform data)
-	return d.getLegacyTokenByKey(key)
-}
-
-func (d *BboltDB) getLegacyTokenByKey(key string) (string, error) {
-	var token string
+// DeviceTokenByKey get device token of specified key, preferring the iOS token.
+func (d *BboltDB) DeviceTokenByKey(key string) (*DeviceRecord, error) {
+	var record *DeviceRecord
 	err := db.View(func(tx *bbolt.Tx) error {
-		bs := tx.Bucket([]byte(bucketName)).Get([]byte(key))
-		if bs == nil {
-			return fmt.Errorf("failed to get [%s] device token from database", key)
+		bucket := tx.Bucket([]byte(bucketName))
+
+		// New format: key|<deviceType> -> JSON DeviceRecord (or legacy raw token)
+		if bs := bucket.Get([]byte(key + "|" + DeviceTypeIOS)); bs != nil {
+			r := parseStoredRecord(string(bs), DeviceTypeIOS)
+			if r.Token != "" {
+				record = r
+				return nil
+			}
 		}
-		token = string(bs)
-		if len(token) == 0 {
-			return fmt.Errorf("device token invalid")
+
+		// Legacy format: key -> JSON DeviceRecord (upstream) or raw token (old bark)
+		if bs := bucket.Get([]byte(key)); bs != nil {
+			r := parseDeviceRecord(string(bs))
+			if r.Token != "" {
+				record = r
+				return nil
+			}
+		}
+
+		// Any other device type (e.g. android)
+		prefix := []byte(key + "|")
+		c := bucket.Cursor()
+		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			deviceType := string(k[len(prefix):])
+			r := parseStoredRecord(string(v), deviceType)
+			if r.Token != "" {
+				record = r
+				return nil
+			}
 		}
 		return nil
 	})
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return token, nil
+	if record == nil {
+		return nil, fmt.Errorf("failed to get [%s] device token from database", key)
+	}
+	return record, nil
 }
 
-func (d *BboltDB) getTokenByKey(key, platform string) (string, error) {
-	bk := []byte(key + "|" + platform)
-	var token string
-	err := db.View(func(tx *bbolt.Tx) error {
-		bs := tx.Bucket([]byte(bucketName)).Get(bk)
-		if bs == nil {
-			return fmt.Errorf("not found")
-		}
-		token = string(bs)
-		if len(token) == 0 {
-			return fmt.Errorf("device token invalid")
-		}
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	return token, nil
+// parseStoredRecord parses a per-type entry, using the key suffix as the authoritative device type.
+func parseStoredRecord(raw, deviceType string) *DeviceRecord {
+	record := parseDeviceRecord(raw)
+	record.Type = normalizeDeviceType(deviceType)
+	return record
 }
 
-// DeviceTokensByKey returns all platform tokens for a key: map[platform]token
+// DeviceTokensByKey returns all device tokens for a key: map[deviceType]token
 func (d *BboltDB) DeviceTokensByKey(key string) (map[string]string, error) {
 	result := make(map[string]string)
 	prefix := []byte(key + "|")
@@ -107,20 +113,24 @@ func (d *BboltDB) DeviceTokensByKey(key string) (map[string]string, error) {
 		bucket := tx.Bucket([]byte(bucketName))
 		c := bucket.Cursor()
 		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
-			platform := string(k[len(prefix):])
-			result[platform] = string(v)
+			deviceType := normalizeDeviceType(string(k[len(prefix):]))
+			record := parseStoredRecord(string(v), deviceType)
+			if record.Token != "" {
+				result[deviceType] = record.Token
+			}
+		}
+
+		// Legacy format: key -> JSON DeviceRecord or raw token
+		if bs := bucket.Get([]byte(key)); bs != nil {
+			record := parseDeviceRecord(string(bs))
+			if record.Token != "" && result[record.Type] == "" {
+				result[record.Type] = record.Token
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	// Fallback: also check old format (no platform suffix) - treat as ios
-	if _, hasIOS := result[PlatformIOS]; !hasIOS {
-		if token, err := d.getLegacyTokenByKey(key); err == nil && token != "" {
-			result[PlatformIOS] = token
-		}
 	}
 
 	if len(result) == 0 {
@@ -129,36 +139,54 @@ func (d *BboltDB) DeviceTokensByKey(key string) (map[string]string, error) {
 	return result, nil
 }
 
-// SaveDeviceToken create or update device token of specified key and platform
-func (d *BboltDB) SaveDeviceTokenByKey(key, deviceToken, platform string) (string, error) {
-	err := db.Update(func(tx *bbolt.Tx) error {
+// SaveDeviceTokenByKey create or update device token of specified key and device type
+func (d *BboltDB) SaveDeviceTokenByKey(key, deviceToken, deviceType string) (string, error) {
+	deviceType = normalizeDeviceType(deviceType)
+	record := DeviceRecord{Token: deviceToken, Type: deviceType, UpdatedAt: time.Now().Unix()}
+	data, err := json.Marshal(record)
+	if err != nil {
+		return "", err
+	}
+
+	err = db.Update(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket([]byte(bucketName))
 
-		// Check if any platform token exists for this key (new format)
+		// Check if any token exists for this key (new or legacy format)
 		hasExisting := false
-		prefix := []byte(key + "|")
-		c := bucket.Cursor()
-		for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
-			hasExisting = true
-			break
-		}
-		// Also check old format
-		if !hasExisting {
-			hasExisting = bucket.Get([]byte(key)) != nil
+		if key != "" {
+			prefix := []byte(key + "|")
+			c := bucket.Cursor()
+			for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+				hasExisting = true
+				break
+			}
+			if !hasExisting {
+				hasExisting = bucket.Get([]byte(key)) != nil
+			}
 		}
 
 		// If the deviceKey is empty or has no existing tokens, generate a new UUID
 		if key == "" || !hasExisting {
 			key = shortuuid.New()
+		} else {
+			// Migrate legacy key -> preserve its record under its own type before deleting it.
+			if bs := bucket.Get([]byte(key)); bs != nil {
+				legacy := parseDeviceRecord(string(bs))
+				if legacy.Token != "" && legacy.Type != deviceType {
+					legacyData, err := json.Marshal(legacy)
+					if err != nil {
+						return err
+					}
+					if err := bucket.Put([]byte(key+"|"+legacy.Type), legacyData); err != nil {
+						return err
+					}
+				}
+				_ = bucket.Delete([]byte(key))
+			}
 		}
 
-		// Migrate: delete old format key if it exists
-		if bucket.Get([]byte(key)) != nil {
-			_ = bucket.Delete([]byte(key))
-		}
-
-		// Store with platform suffix
-		return bucket.Put([]byte(key+"|"+platform), []byte(deviceToken))
+		// Store with device type suffix
+		return bucket.Put([]byte(key+"|"+deviceType), data)
 	})
 
 	if err != nil {
@@ -173,10 +201,10 @@ func (d *BboltDB) DeleteDeviceByKey(key string) error {
 	return db.Update(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket([]byte(bucketName))
 
-		// Delete old format
+		// Delete legacy format
 		_ = bucket.Delete([]byte(key))
 
-		// Delete all platform-specific keys
+		// Delete all device-type specific keys
 		prefix := []byte(key + "|")
 		var delKeys [][]byte
 		c := bucket.Cursor()

@@ -266,14 +266,14 @@ func push(params map[string]interface{}) (int, error) {
 	var lastErr error
 	pushed := false
 
-	// Push to iOS via APNS
-	if token, ok := tokens[database.PlatformIOS]; ok && token != "" {
+	// Push to iOS via APNS (watchOS is not supported)
+	if token, ok := tokens[database.DeviceTypeIOS]; ok && token != "" {
 		msg.DeviceToken = token
 		code, pushErr := apns.Push(&msg)
 		if pushErr != nil {
 			// Invalid token, clear it from database
 			if code == 410 || (code == 400 && strings.Contains(pushErr.Error(), "BadDeviceToken")) {
-				_, _ = db.SaveDeviceTokenByKey(msg.DeviceKey, "", database.PlatformIOS)
+				_, _ = db.SaveDeviceTokenByKey(msg.DeviceKey, "", database.DeviceTypeIOS)
 			}
 			lastErr = pushErr
 		} else {
@@ -282,7 +282,7 @@ func push(params map[string]interface{}) (int, error) {
 	}
 
 	// Push to Android via FCM
-	if token, ok := tokens[database.PlatformAndroid]; ok && token != "" {
+	if token, ok := tokens[database.DeviceTypeAndroid]; ok && token != "" {
 		if fcm.IsEnabled() {
 			fcmMsg := fcm.PushMessage{
 				DeviceToken: token,
@@ -295,7 +295,7 @@ func push(params map[string]interface{}) (int, error) {
 			if pushErr != nil {
 				// Invalid/unregistered token, clear it
 				if code == 404 {
-					_, _ = db.SaveDeviceTokenByKey(msg.DeviceKey, "", database.PlatformAndroid)
+					_, _ = db.SaveDeviceTokenByKey(msg.DeviceKey, "", database.DeviceTypeAndroid)
 				}
 				lastErr = pushErr
 			} else {
