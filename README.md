@@ -19,27 +19,43 @@ iOS and can optionally use Firebase Cloud Messaging (FCM) for Android clients.
 
 ### For Docker User
 
-![Docker Automated build](https://img.shields.io/docker/automated/finab/bark-server.svg) ![Image Size](https://img.shields.io/docker/image-size/finab/bark-server?sort=date) ![License](https://img.shields.io/github/license/finb/bark-server)
+This fork automatically publishes FCM-enabled images to the GitHub Container Registry:
 
-The docker image is already available, you can use the following command to run the bark server:
+- `ghcr.io/wx2020/bark-server:latest`
+- `ghcr.io/wx2020/bark-server:<upstream-tag>-fcm` (for example `v2.4.1-fcm`)
+
+Every image is built from this fork's `master` branch, so the Android FCM patch is included.
+The version is derived from the latest upstream tag reachable from the commit. Images are
+rebuilt and pushed on every push to `master`, on `v*-fcm` tags, and by manual workflow
+dispatch.
 
 ``` sh
-docker run -dt --name bark -p 8080:8080 -v `pwd`/bark-data:/data finab/bark-server
+docker run -dt --name bark -p 8080:8080 -v `pwd`/bark-data:/data ghcr.io/wx2020/bark-server:latest
 ```
 
-You can also use the GitHub Container Registry image:
+To enable Android FCM push, mount the Firebase service account JSON and pass its path
+and Firebase project ID:
 
 ``` sh
-docker run -dt --name bark -p 8080:8080 -v `pwd`/bark-data:/data ghcr.io/finb/bark-server
+docker run -dt --name bark \
+  -p 8080:8080 \
+  -v "$(pwd)/bark-data:/data" \
+  -v "$(pwd)/firebase-service-account.json:/run/secrets/firebase-service-account.json:ro" \
+  -e BARK_SERVER_FCM_CREDENTIALS=/run/secrets/firebase-service-account.json \
+  -e BARK_SERVER_FCM_PROJECT_ID=my-firebase-project \
+  ghcr.io/wx2020/bark-server:latest
 ```
 
 If you use the docker-compose tool, you can copy docker-copose.yaml under this project to any directory and run it:
 
 ``` sh
 mkdir bark-server && cd bark-server
-curl -sL https://github.com/Finb/bark-server/raw/master/deploy/docker-compose.yaml > docker-compose.yaml
+curl -sL https://github.com/wx2020/bark-server/raw/master/deploy/docker-compose.yaml > docker-compose.yaml
 docker compose up -d
 ```
+
+The upstream images (`finab/bark-server`, `ghcr.io/finb/bark-server`) do not contain
+this fork's Android FCM changes.
 
 ### For General User 
 

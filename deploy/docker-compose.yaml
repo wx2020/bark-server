@@ -1,10 +1,15 @@
 version: '3.8'
 services:
   bark-server:
-    image: finab/bark-server
+    image: ghcr.io/wx2020/bark-server:latest
     container_name: bark-server
     restart: always
     volumes:
       - ./data:/data
+      # For Android FCM push, also mount the Firebase service account JSON:
+      # - ./firebase-service-account.json:/run/secrets/firebase-service-account.json:ro
+    # environment:
+    #   BARK_SERVER_FCM_CREDENTIALS: /run/secrets/firebase-service-account.json
+    #   BARK_SERVER_FCM_PROJECT_ID: my-firebase-project
     ports:
       - "8080:8080"

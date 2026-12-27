@@ -47,8 +47,11 @@ docker run -dt --name bark \
   -v "$(pwd)/firebase-service-account.json:/run/secrets/firebase-service-account.json:ro" \
   -e BARK_SERVER_FCM_CREDENTIALS=/run/secrets/firebase-service-account.json \
   -e BARK_SERVER_FCM_PROJECT_ID=my-firebase-project \
-  finab/bark-server
+  ghcr.io/wx2020/bark-server:latest
 ```
+
+The FCM-enabled fork image is also available as a versioned tag matching the upstream
+release plus a `-fcm` suffix, for example `ghcr.io/wx2020/bark-server:v2.4.1-fcm`.
 
 ## Register an Android device
 

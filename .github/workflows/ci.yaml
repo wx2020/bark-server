@@ -1,71 +1,135 @@
-name: Build And Push
+name: Build And Push (FCM)
+
 on:
   push:
-    tags:        
-      - '*' 
-      
+    branches:
+      - master
+    tags:
+      - 'v*-fcm'
+  workflow_dispatch:
+
+concurrency:
+  group: docker-publish-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/wx2020/bark-server
+
 jobs:
   docker:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       packages: write
     steps:
-      -
-        name: Checkout
+      - name: Checkout
         uses: actions/checkout@v4
-      -
-        name: Set up Go
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Compute image version
+        id: version
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME}"
+            case "${version}" in
+              v*-fcm) ;;
+              *)
+                echo "Tag must look like vX.Y.Z-fcm, got ${version}" >&2
+                exit 1
+                ;;
+            esac
+          else
+            git fetch --force https://github.com/Finb/bark-server.git 'refs/tags/*:refs/tags/*'
+            upstream_tag="$(git describe --tags --match 'v[0-9]*' --abbrev=0)"
+            version="${upstream_tag}-fcm"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Publishing ${IMAGE}:${version} and ${IMAGE}:latest"
+
+      - name: Set up Go
         uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      -
-        name: Set up Task
-        uses: go-task/setup-task@v1
-      -
-        name: Set up QEMU
+
+      - name: Verify FCM support in source
+        run: |
+          set -euo pipefail
+          test -f fcm/fcm.go
+          grep -q 'BARK_SERVER_FCM_CREDENTIALS' main.go
+          grep -q 'BARK_SERVER_FCM_PROJECT_ID' main.go
+          grep -q 'fcm.Push' route_push.go
+          go test ./fcm/...
+          go build ./...
+
+      - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
-      -
-        name: Set up Docker Buildx
+
+      - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-      -
-        name: Login to DockerHub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      -
-        name: Login to GitHub Container Registry
+
+      - name: Login to GitHub Container Registry
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Environment Variable
-        id: vars
-        run: echo "build_version=$(git describe --tags)" >> "$GITHUB_OUTPUT"
-      -
-        name: Build and push
+
+      - name: Build and push
         id: docker_build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./deploy/Dockerfile
-          platforms:  |
+          platforms: |
             linux/arm
             linux/arm64
             linux/amd64
           tags: |
-            finab/bark-server:latest
-            finab/bark-server:${{ steps.vars.outputs.build_version }}
-            ghcr.io/finb/bark-server:latest
-            ghcr.io/finb/bark-server:${{ steps.vars.outputs.build_version }}          
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+          build-args: |
+            BUILD_VERSION=${{ steps.version.outputs.version }}
+            VCS_REF=${{ github.sha }}
           push: true
-      -
-        name: Image digest
-        run: echo ${{ steps.docker_build.outputs.digest }}
-      -
-        name: Create GitHub Release
-        run: task release
+
+      - name: Image digest
+        run: echo "${{ steps.docker_build.outputs.digest }}"
+
+      - name: Verify published image (version + FCM)
         env:
-          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE}:${VERSION}"
+          docker pull --platform linux/amd64 "${image}"
+
+          version_output="$(docker run --rm --platform linux/amd64 --entrypoint bark-server "${image}" --version 2>&1)"
+          echo "${version_output}"
+          grep -Fq "${VERSION}" <<<"${version_output}"
+
+          help_output="$(docker run --rm --platform linux/amd64 --entrypoint bark-server "${image}" --help 2>&1)"
+          grep -q -- '--fcm-credentials' <<<"${help_output}"
+          grep -q -- '--fcm-project-id' <<<"${help_output}"
+
+          docker rm -f bark-fcm-verify >/dev/null 2>&1 || true
+          docker run -d --name bark-fcm-verify -p 18080:8080 "${image}" >/dev/null
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/ping >/dev/null; then
+              break
+            fi
+            sleep 1
+            if [ "$i" -eq 30 ]; then
+              docker logs bark-fcm-verify
+              exit 1
+            fi
+          done
+
+          response="$(curl -fsS -X POST http://127.0.0.1:18080/register \
+            -H 'Content-Type: application/json' \
+            -d '{"device_token":"fcm-ci-registration-token","platform":"android"}')"
+          echo "${response}"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d.get("code")==200, d; data=d.get("data") or {}; assert data.get("platform")=="android", d; assert data.get("device_key"), d' "${response}"
+          docker rm -f bark-fcm-verify >/dev/null 2>&1 || true

@@ -1,23 +1,32 @@
 FROM golang:1-alpine AS builder
 
+ARG BUILD_VERSION=""
+ARG VCS_REF=""
+
 COPY . /go/src/github.com/finb/bark-server
 
 WORKDIR /go/src/github.com/finb/bark-server
 
 RUN set -ex \
     && apk add git gcc libc-dev \
-    && BUILD_VERSION=$(git describe --tags) \
+    && BUILD_VERSION="${BUILD_VERSION:-$(git describe --tags --always)}" \
     && BUILD_DATE=$(date "+%F %T") \
-    && COMMIT_SHA1=$(git rev-parse HEAD) \
+    && VCS_REF="${VCS_REF:-$(git rev-parse HEAD)}" \
     && go install -trimpath -ldflags \
             "-X 'main.version=${BUILD_VERSION}' \
              -X 'main.buildDate=${BUILD_DATE}' \
-             -X 'main.commitID=${COMMIT_SHA1}' \
+             -X 'main.commitID=${VCS_REF}' \
              -w -s"
 
 FROM alpine
 
+ARG BUILD_VERSION=""
+ARG VCS_REF=""
+
 LABEL maintainer="mritd <mritd@linux.com>"
+LABEL org.opencontainers.image.title="bark-server (FCM fork)"
+LABEL org.opencontainers.image.version="${BUILD_VERSION}"
+LABEL org.opencontainers.image.revision="${VCS_REF}"
 
 # set up nsswitch.conf for Go's "netgo" implementation
 # - https://github.com/golang/go/blob/go1.9.1/src/net/conf.go#L194-L275
