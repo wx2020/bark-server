@@ -26,8 +26,7 @@ This fork automatically publishes FCM-enabled images to the GitHub Container Reg
 
 Every image is built from this fork's `master` branch, so the Android FCM patch is included.
 The version is derived from the latest upstream tag reachable from the commit. Images are
-rebuilt and pushed on every push to `master`, on `v*-fcm` tags, and by manual workflow
-dispatch.
+rebuilt and pushed on every push to `master` and by manual workflow dispatch.
 
 ``` sh
 docker run -dt --name bark -p 8080:8080 -v `pwd`/bark-data:/data ghcr.io/wx2020/bark-server:latest
